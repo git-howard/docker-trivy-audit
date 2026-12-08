@@ -37,6 +37,7 @@ TIMEOUT="15m"
 SKIP_DB_UPDATE=false
 UPDATE_JAVA_DB=false
 JAVA_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-java-db:1"
+SKIP_OS_CHECK=false
 FORCE_INTERACTIVE=false
 NON_INTERACTIVE=false
 if [[ ! -t 0 ]]; then
@@ -95,6 +96,7 @@ show_help() {
       --skip-db-update           跳过漏洞数据库更新 (适用于离线/内网隔离环境)
       --update-java-db           连网下载/更新 Java jar 依赖数据库 (默认: 跳过)
       --java-db-repository <REPO> 自定义 Java 依赖数据库仓库 (默认: ghcr.io/aquasecurity/trivy-java-db:1)
+      --skip-os-check            跳过在线查询镜像底包(OS)官方最新版本 (仍复用本地缓存)
   -y, --non-interactive          以非交互模式直接执行 (跳过启动配置向导问询)
       --cleanup                  远程评估完成后自动清理本地拉取的临时镜像 (默认: true)
       --no-cleanup               远程评估完成后保留本地拉取的临时镜像
@@ -189,6 +191,10 @@ parse_args() {
             --java-db-repository)
                 JAVA_DB_REPOSITORY="$2"
                 shift 2
+                ;;
+            --skip-os-check)
+                SKIP_OS_CHECK=true
+                shift
                 ;;
             -y|--non-interactive|--batch)
                 NON_INTERACTIVE=true
@@ -1572,6 +1578,308 @@ print(f"{crit} {high} {med} {low} {sec}")
     fi
 }
 
+# 解析所有扫描镜像的底层 OS 底包当前版本，并比对官方最新版本（含发布日期，带 24h 本地缓存）
+resolve_all_os_base_info() {
+    local os_map_file="${OUTPUT_DIR}/os_base_map.tsv"
+    local os_cache_dir="${CACHE_DIR}/os_releases"
+    mkdir -p "$os_cache_dir"
+    : > "$os_map_file"
+
+    if [[ "$SKIP_OS_CHECK" == true ]]; then
+        log_info "跳过在线查询镜像底包 (OS) 官方最新版本 (--skip-os-check)，将优先复用本地缓存..."
+    else
+        log_info "正在解析镜像底层 OS 底包版本并比对官方最新发行信息 (含 24h 本地缓存)..."
+    fi
+
+    local py_cmd=""
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import json, urllib.request" >/dev/null 2>&1; then
+        py_cmd="python3"
+    elif command -v python >/dev/null 2>&1 && python -c "import json, urllib.request" >/dev/null 2>&1; then
+        py_cmd="python"
+    fi
+
+    if [[ -n "$py_cmd" ]]; then
+        "$py_cmd" - "${OUTPUT_DIR}/raw_json" "$os_cache_dir" "$os_map_file" "$SKIP_OS_CHECK" << 'PYEOF'
+import os, sys, glob, json, time, datetime, subprocess, urllib.request, urllib.error
+
+raw_dir = sys.argv[1]
+cache_dir = sys.argv[2]
+map_file = sys.argv[3]
+skip_net = (sys.argv[4].lower() == "true")
+
+TTL_SEC = 86400
+today = datetime.date.today().isoformat()
+mem_cache = {}
+network_offline = False
+
+FAMILY_MAP = {
+    "debian": ("Debian", "debian"),
+    "alpine": ("Alpine", "alpine-linux"),
+    "ubuntu": ("Ubuntu", "ubuntu"),
+    "redhat": ("RHEL", "rhel"),
+    "rhel": ("RHEL", "rhel"),
+    "oracle": ("Oracle Linux", "oracle-linux"),
+    "centos-stream": ("CentOS Stream", "centos-stream"),
+    "rocky": ("Rocky Linux", "rocky-linux"),
+    "alma": ("AlmaLinux", "almalinux"),
+    "amazon": ("Amazon Linux", "amazon-linux"),
+    "suse linux enterprise server": ("SLES", "sles"),
+    "sles": ("SLES", "sles"),
+    "suse linux enterprise micro": ("SLES Micro", "suse-linux-micro"),
+    "opensuse.leap": ("openSUSE", "opensuse"),
+    "opensuse": ("openSUSE", "opensuse"),
+    "fedora": ("Fedora", "fedora"),
+    "photon": ("Photon", "photon"),
+}
+
+ROLLING_FAMILIES = {
+    "wolfi": "Wolfi",
+    "chainguard": "Chainguard",
+    "arch": "Arch Linux",
+    "opensuse.tumbleweed": "openSUSE Tumbleweed",
+    "gentoo": "Gentoo",
+    "kali": "Kali Linux",
+}
+
+def clean_field(val):
+    if val is None:
+        return "-"
+    s = str(val).replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+    return s if s else "-"
+
+def resolve_family(fam, name):
+    f = (fam or "").strip().lower()
+    n = (name or "").strip().lower()
+    if f in ROLLING_FAMILIES:
+        return (ROLLING_FAMILIES[f], None, True)
+    if f == "centos":
+        # CentOS 9+ / Stream 自动映射到 centos-stream
+        major = n.split(".")[0].split()[0] if n else ""
+        is_stream = ("stream" in n)
+        if not is_stream and major.isdigit() and int(major) >= 9:
+            is_stream = True
+        if is_stream:
+            return ("CentOS Stream", "centos-stream", False)
+        return ("CentOS", "centos", False)
+    if f in FAMILY_MAP:
+        disp, slug = FAMILY_MAP[f]
+        return (disp, slug, False)
+    disp = fam.strip().title() if fam else "Unknown"
+    return (disp, None, False)
+
+def fetch_cycles(slug):
+    global network_offline
+    if slug in mem_cache:
+        return mem_cache[slug]
+
+    cache_path = os.path.join(cache_dir, f"{slug}.json")
+    stale_data = None
+    if os.path.isfile(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as cf:
+                stale_data = json.load(cf)
+            if (time.time() - os.path.getmtime(cache_path)) < TTL_SEC and isinstance(stale_data, list) and stale_data:
+                mem_cache[slug] = stale_data
+                return stale_data
+        except Exception:
+            stale_data = None
+
+    if skip_net or network_offline:
+        mem_cache[slug] = stale_data
+        return stale_data
+
+    url = f"https://endoflife.date/api/{slug}.json"
+    data = None
+    had_net_error = False
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "docker-trivy-audit/1.0",
+            "Accept": "application/json",
+        })
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            had_net_error = True
+    except Exception:
+        had_net_error = True
+
+    # 若 urllib 因证书或代理兼容问题失败，回退尝试 curl
+    if data is None and had_net_error:
+        try:
+            res = subprocess.run(
+                ["curl", "-fsSL", "--connect-timeout", "5", "--max-time", "8", "-A", "docker-trivy-audit/1.0", url],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
+            )
+            if res.returncode == 0 and res.stdout:
+                data = json.loads(res.stdout.decode("utf-8"))
+                had_net_error = False
+        except Exception:
+            pass
+
+    if isinstance(data, list) and data:
+        try:
+            with open(cache_path, "w", encoding="utf-8") as cf:
+                json.dump(data, cf, ensure_ascii=False)
+        except Exception:
+            pass
+        mem_cache[slug] = data
+        return data
+
+    if had_net_error:
+        network_offline = True
+    mem_cache[slug] = stale_data
+    return stale_data
+
+def is_cycle_eol(item):
+    eol = item.get("eol")
+    if eol is True:
+        return True
+    if isinstance(eol, str) and len(eol) >= 10:
+        return eol[:10] < today
+    return False
+
+def find_matching_cycle(cycles, cur_ver):
+    if not cycles or not cur_ver:
+        return None
+    cv = cur_ver.strip()
+    for item in cycles:
+        cy = str(item.get("cycle") or "").strip()
+        if not cy:
+            continue
+        if cv == cy or cv.startswith(cy + ".") or cv.startswith(cy + "-"):
+            return item
+    major = cv.split(".")[0]
+    if major:
+        for item in cycles:
+            cy = str(item.get("cycle") or "").strip()
+            if cy == major:
+                return item
+    return None
+
+def version_is_latest(cur_ver, latest_ver):
+    cv = (cur_ver or "").strip().lower()
+    lv = (latest_ver or "").strip().lower()
+    if not cv or not lv:
+        return False
+    return cv == lv or lv.startswith(cv + " ")
+
+rows = []
+for jf in sorted(glob.glob(os.path.join(raw_dir, "*.json"))):
+    safe_name = os.path.splitext(os.path.basename(jf))[0]
+    try:
+        with open(jf, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except Exception:
+        rows.append((safe_name, "-", "-", "-", "-", "none"))
+        continue
+
+    os_obj = (doc.get("Metadata") or {}).get("OS")
+    if not isinstance(os_obj, dict) or not (os_obj.get("Family") or os_obj.get("Name")):
+        rows.append((safe_name, "无 OS 底包", "-", "-", "-", "none"))
+        continue
+
+    raw_fam = str(os_obj.get("Family") or "").strip()
+    raw_name = str(os_obj.get("Name") or "").strip()
+    trivy_eosl = bool(os_obj.get("EOSL"))
+
+    disp_fam, slug, is_rolling = resolve_family(raw_fam, raw_name)
+    cur_display = f"{disp_fam} {raw_name}".strip() if raw_name else disp_fam
+
+    if is_rolling:
+        rows.append((safe_name, cur_display, "Rolling", "-", "滚动发行版 (Rolling)", "rolling"))
+        continue
+
+    if not slug:
+        status = "eosl" if trivy_eosl else "unknown"
+        rows.append((safe_name, cur_display, "-", "-", "未收录发行版", status))
+        continue
+
+    cycles = fetch_cycles(slug)
+    if not cycles:
+        status = "eosl" if trivy_eosl else "unknown"
+        hint = "已跳过在线查询" if skip_net else "未查询到(离线/未收录)"
+        rows.append((safe_name, cur_display, "-", "-", hint, status))
+        continue
+
+    # 选取已发布周期中的最新版本 (避免超前选用未正式发布的未来规划周期)
+    top = None
+    for item in cycles:
+        rd = str(item.get("releaseDate") or "").strip()
+        if not rd or rd <= today:
+            top = item
+            break
+    if top is None:
+        top = cycles[0]
+
+    latest_ver = str(top.get("latest") or top.get("cycle") or "").strip()
+    latest_date = str(top.get("latestReleaseDate") or top.get("releaseDate") or "").strip()
+    top_eol_tag = " [已停维]" if is_cycle_eol(top) else ""
+
+    if latest_ver and latest_date:
+        latest_disp = f"{disp_fam} {latest_ver} ({latest_date}){top_eol_tag}"
+    elif latest_ver:
+        latest_disp = f"{disp_fam} {latest_ver}{top_eol_tag}"
+    else:
+        latest_disp = "未收录版本信息"
+
+    matched_cycle = find_matching_cycle(cycles, raw_name)
+    is_eosl = trivy_eosl or (matched_cycle is not None and is_cycle_eol(matched_cycle))
+
+    if is_eosl:
+        status = "eosl"
+    elif version_is_latest(raw_name, latest_ver):
+        status = "latest"
+    elif latest_ver:
+        status = "outdated"
+    else:
+        status = "unknown"
+
+    rows.append((
+        safe_name,
+        cur_display,
+        latest_ver or "-",
+        latest_date or "-",
+        latest_disp,
+        status,
+    ))
+
+with open(map_file, "w", encoding="utf-8") as mf:
+    for r in rows:
+        mf.write("\t".join(clean_field(c) for c in r) + "\n")
+PYEOF
+    elif command -v jq >/dev/null 2>&1; then
+        for jf in "${OUTPUT_DIR}"/raw_json/*.json; do
+            [[ -f "$jf" ]] || continue
+            local s_name
+            s_name=$(basename "$jf" .json)
+            local fam name eosl
+            fam=$(jq -r '.Metadata.OS.Family // ""' "$jf" 2>/dev/null || echo "")
+            name=$(jq -r '.Metadata.OS.Name // ""' "$jf" 2>/dev/null || echo "")
+            eosl=$(jq -r '.Metadata.OS.EOSL // false' "$jf" 2>/dev/null || echo "false")
+            if [[ -z "$fam" && -z "$name" ]]; then
+                printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$s_name" "无 OS 底包" "-" "-" "-" "none" >> "$os_map_file"
+            else
+                local cur="${fam} ${name}"
+                local st="unknown"
+                [[ "$eosl" == "true" ]] && st="eosl"
+                printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$s_name" "$cur" "-" "-" "未查询(需Python)" "$st" >> "$os_map_file"
+            fi
+        done
+    fi
+}
+
+# 根据镜像安全文件名读取预解析的底包版本信息 (固定返回 5 列制表符分隔字段)
+get_os_base_info() {
+    local safe_name="$1"
+    local os_map_file="${OUTPUT_DIR}/os_base_map.tsv"
+    if [[ -f "$os_map_file" ]]; then
+        awk -F'\t' -v k="$safe_name" '$1==k {print $2"\t"$3"\t"$4"\t"$5"\t"$6; found=1; exit} END {if(!found) print "-\t-\t-\t-\tnone"}' "$os_map_file" 2>/dev/null || printf "-\t-\t-\t-\tnone\n"
+    else
+        printf "-\t-\t-\t-\tnone\n"
+    fi
+}
+
 # 执行单一镜像的本地 Trivy 容器扫描 (关键优化: 本地引擎、离线数据库比对、禁止向公网发起请求)
 scan_image() {
     local target="$1"
@@ -2029,6 +2337,7 @@ run_remote_audit() {
 
     # 6. 生成本地 Markdown 与 HTML 汇总报告及任务简报
     log_step "生成评估汇总报告与任务简报"
+    resolve_all_os_base_info
     generate_markdown_report
     generate_html_report
     generate_task_brief
@@ -2089,8 +2398,8 @@ generate_markdown_report() {
 
 ## 📊 镜像风险与关联容器评估总览
 
-| 目标镜像 | 关联活跃容器 | 严重 (CRITICAL) | 高危 (HIGH) | 中危 (MEDIUM) | 低危 (LOW) | 凭证泄露 (SECRETS) | 综合评级 | 详细报告 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| 目标镜像 | 关联活跃容器 | 当前底包版本 | 最新底包版本 (发布日期) | 严重 (CRITICAL) | 高危 (HIGH) | 中危 (MEDIUM) | 低危 (LOW) | 凭证泄露 (SECRETS) | 综合评级 | 详细报告 |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 EOF
 
     local total_crit=0
@@ -2098,6 +2407,10 @@ EOF
     local total_med=0
     local total_low=0
     local total_sec=0
+    local os_total_count=0
+    local os_eosl_count=0
+    local os_outdated_count=0
+    local os_latest_count=0
 
     for img in "${TARGET_IMAGES[@]}"; do
         local safe_name
@@ -2109,6 +2422,33 @@ EOF
         local txt_rel="raw_txt/${safe_name}.txt"
         local containers
         containers=$(get_associated_containers "$img")
+
+        local os_row os_cur os_lat_ver os_lat_date os_lat_disp os_status
+        os_row=$(get_os_base_info "$safe_name")
+        IFS=$'\t' read -r os_cur os_lat_ver os_lat_date os_lat_disp os_status <<< "$os_row"
+        os_cur="${os_cur:-"-"}"; os_lat_disp="${os_lat_disp:-"-"}"; os_status="${os_status:-"none"}"
+
+        local os_cur_md="$os_cur"
+        local os_lat_md="$os_lat_disp"
+        if [[ "$os_status" != "none" ]]; then
+            os_total_count=$((os_total_count + 1))
+            if [[ "$os_status" == "eosl" ]]; then
+                os_eosl_count=$((os_eosl_count + 1))
+                os_cur_md="\`$os_cur\` ⚠️*(已过保)*"
+                [[ "$os_lat_disp" != "-" ]] && os_lat_md="\`$os_lat_disp\`"
+            elif [[ "$os_status" == "latest" ]]; then
+                os_latest_count=$((os_latest_count + 1))
+                os_cur_md="\`$os_cur\`"
+                os_lat_md="\`$os_lat_disp\` ✅"
+            elif [[ "$os_status" == "outdated" ]]; then
+                os_outdated_count=$((os_outdated_count + 1))
+                os_cur_md="\`$os_cur\`"
+                os_lat_md="\`$os_lat_disp\`"
+            else
+                os_cur_md="\`$os_cur\`"
+                [[ "$os_lat_disp" != "-" ]] && os_lat_md="\`$os_lat_disp\`"
+            fi
+        fi
 
         if [[ -f "$json_file" && -s "$json_file" ]]; then
             local counts
@@ -2137,9 +2477,9 @@ EOF
                 badge="🟡 中度风险"
             fi
 
-            echo "| \`$display_name\` | \`$containers\` | **$crit** | $high | $med | $low | $sec | $badge | [查看文本]($txt_rel) |" >> "$md_file"
+            echo "| \`$display_name\` | \`$containers\` | $os_cur_md | $os_lat_md | **$crit** | $high | $med | $low | $sec | $badge | [查看文本]($txt_rel) |" >> "$md_file"
         else
-            echo "| \`$display_name\` | \`$containers\` | - | - | - | - | - | ⚪ 扫描失败 | - |" >> "$md_file"
+            echo "| \`$display_name\` | \`$containers\` | - | - | - | - | - | - | - | ⚪ 扫描失败 | - |" >> "$md_file"
         fi
     done
 
@@ -2151,6 +2491,7 @@ EOF
 - **中危漏洞 (MEDIUM)**: ${total_med}
 - **低危漏洞 (LOW)**: ${total_low}
 - **敏感信息泄露 (SECRETS)**: **${total_sec}**
+- **镜像底包版本态势**: 共 **${os_total_count}** 个含 OS 底包镜像（🔴 已停止维护/EOSL: **${os_eosl_count}**，🟡 有更新版本: **${os_outdated_count}**，🟢 已是最新: **${os_latest_count}**）
 
 ---
 *本报告由 \`docker-trivy-audit.sh\` 自动化生成*
@@ -2181,6 +2522,18 @@ generate_html_report() {
         local containers
         containers=$(get_associated_containers "$img")
 
+        local os_row os_cur os_lat_ver os_lat_date os_lat_disp os_status
+        os_row=$(get_os_base_info "$safe_name")
+        IFS=$'\t' read -r os_cur os_lat_ver os_lat_date os_lat_disp os_status <<< "$os_row"
+        os_cur="${os_cur:-"-"}"; os_lat_ver="${os_lat_ver:-"-"}"; os_lat_date="${os_lat_date:-"-"}"; os_lat_disp="${os_lat_disp:-"-"}"; os_status="${os_status:-"none"}"
+
+        local js_disp="${display_name//\\/\\\\}"; js_disp="${js_disp//\"/\\\"}"
+        local js_cnt="${containers//\\/\\\\}"; js_cnt="${js_cnt//\"/\\\"}"
+        local js_os_cur="${os_cur//\\/\\\\}"; js_os_cur="${js_os_cur//\"/\\\"}"
+        local js_os_lat="${os_lat_disp//\\/\\\\}"; js_os_lat="${js_os_lat//\"/\\\"}"
+        local js_os_date="${os_lat_date//\\/\\\\}"; js_os_date="${js_os_date//\"/\\\"}"
+        local js_os_status="${os_status//\\/\\\\}"; js_os_status="${js_os_status//\"/\\\"}"
+
         if [[ -f "$json_file" && -s "$json_file" ]]; then
             local counts
             counts=$(extract_counts "$json_file")
@@ -2193,9 +2546,13 @@ generate_html_report() {
 
             cat << EOF >> "$json_summary_file"
   {
-    image: "$display_name",
-    containers: "$containers",
+    image: "$js_disp",
+    containers: "$js_cnt",
     safeName: "$safe_name",
+    osCurrent: "$js_os_cur",
+    osLatest: "$js_os_lat",
+    osLatestDate: "$js_os_date",
+    osStatus: "$js_os_status",
     critical: $crit,
     high: $high,
     medium: $med,
@@ -2208,9 +2565,13 @@ EOF
         else
             cat << EOF >> "$json_summary_file"
   {
-    image: "$display_name",
-    containers: "$containers",
+    image: "$js_disp",
+    containers: "$js_cnt",
     safeName: "$safe_name",
+    osCurrent: "-",
+    osLatest: "-",
+    osLatestDate: "-",
+    osStatus: "none",
     critical: 0,
     high: 0,
     medium: 0,
@@ -2284,7 +2645,7 @@ EOF
         }
         .stats-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
             gap: 16px;
             margin-bottom: 24px;
         }
@@ -2314,6 +2675,18 @@ EOF
         .stat-card.med .value { color: var(--med); }
         .stat-card.sec .value { color: var(--sec); }
         .stat-card.total .value { color: #60a5fa; }
+        .stat-card.eosl .value { color: #fb7185; }
+        .tag-os {
+            font-family: monospace;
+            font-size: 0.82rem;
+            color: #e2e8f0;
+        }
+        .tag-os-date {
+            font-size: 0.76rem;
+            color: var(--text-sub);
+            display: block;
+            margin-top: 2px;
+        }
 
         .toolbar {
             background: var(--surface);
@@ -2461,14 +2834,19 @@ EOF
                 <div class="label">凭证泄露 (SECRETS)</div>
                 <div class="value" id="stat-sec">0</div>
             </div>
+            <div class="stat-card eosl">
+                <div class="label">底包已过保 (EOSL)</div>
+                <div class="value" id="stat-eosl">0</div>
+            </div>
         </div>
 
         <!-- 过滤与搜索 -->
         <div class="toolbar">
-            <input type="text" id="searchInput" placeholder="🔍 快速搜索镜像名或容器名..." oninput="renderTable()">
+            <input type="text" id="searchInput" placeholder="🔍 快速搜索镜像名、容器名或底包系统..." oninput="renderTable()">
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
                 <button class="btn-filter active" onclick="setFilter('all', this)">全部</button>
                 <button class="btn-filter" onclick="setFilter('crit', this)">仅 CRITICAL</button>
+                <button class="btn-filter" onclick="setFilter('eosl', this)">底包已过保</button>
                 <button class="btn-filter" onclick="setFilter('risk', this)">有风险</button>
                 <button class="btn-filter" onclick="setFilter('running', this)">仅运行中容器</button>
                 <button class="btn-filter" onclick="setFilter('clean', this)">安全无风险</button>
@@ -2483,6 +2861,8 @@ EOF
                     <tr>
                         <th>目标镜像</th>
                         <th>关联活跃容器</th>
+                        <th>当前底包版本</th>
+                        <th>最新底包版本 (发布日期)</th>
                         <th>严重 (CRITICAL)</th>
                         <th>高危 (HIGH)</th>
                         <th>中危 (MEDIUM)</th>
@@ -2514,13 +2894,14 @@ EOF
 
         function calculateStats() {
             let total = scanResults.length;
-            let crit = 0, high = 0, med = 0, sec = 0;
+            let crit = 0, high = 0, med = 0, sec = 0, eoslCount = 0;
 
             scanResults.forEach(item => {
                 crit += item.critical;
                 high += item.high;
                 med += item.medium;
                 sec += item.secrets;
+                if (item.osStatus === 'eosl') eoslCount++;
             });
 
             document.getElementById('stat-total').innerText = total;
@@ -2528,6 +2909,7 @@ EOF
             document.getElementById('stat-high').innerText = high;
             document.getElementById('stat-med').innerText = med;
             document.getElementById('stat-sec').innerText = sec;
+            document.getElementById('stat-eosl').innerText = eoslCount;
         }
 
         function renderTable() {
@@ -2538,10 +2920,13 @@ EOF
             const filtered = scanResults.filter(item => {
                 const matchQuery = !query ||
                                    item.image.toLowerCase().includes(query) ||
-                                   item.containers.toLowerCase().includes(query);
+                                   item.containers.toLowerCase().includes(query) ||
+                                   (item.osCurrent && item.osCurrent.toLowerCase().includes(query)) ||
+                                   (item.osLatest && item.osLatest.toLowerCase().includes(query));
                 if (!matchQuery) return false;
 
                 if (currentFilter === 'crit') return item.critical > 0;
+                if (currentFilter === 'eosl') return item.osStatus === 'eosl';
                 if (currentFilter === 'risk') return (item.critical + item.high + item.medium + item.secrets) > 0;
                 if (currentFilter === 'running') return item.containers !== '-';
                 if (currentFilter === 'clean') return (item.critical + item.high + item.medium + item.secrets) === 0 && item.status === 'success';
@@ -2549,7 +2934,7 @@ EOF
             });
 
             if (filtered.length === 0) {
-                tbody.innerHTML = \`<tr><td colspan="9" style="text-align: center; color: var(--text-sub); padding: 30px;">未发现匹配的记录</td></tr>\`;
+                tbody.innerHTML = \`<tr><td colspan="11" style="text-align: center; color: var(--text-sub); padding: 30px;">未发现匹配的记录</td></tr>\`;
                 return;
             }
 
@@ -2571,10 +2956,26 @@ EOF
                     ? \`<span class="tag-container">\${item.containers}</span>\`
                     : '<span style="color:var(--text-sub);">-</span>';
 
+                const osCurDisplay = item.osCurrent && item.osCurrent !== '-'
+                    ? \`<span class="tag-os">\${item.osCurrent}</span>\` + (item.osStatus === 'eosl' ? ' <span class="badge badge-crit">EOSL</span>' : '')
+                    : '<span style="color:var(--text-sub);">-</span>';
+
+                let osLatDisplay = '<span style="color:var(--text-sub);">-</span>';
+                if (item.osLatest && item.osLatest !== '-') {
+                    const latestBadge = item.osStatus === 'latest' ? ' <span class="badge badge-safe">最新</span>' : '';
+                    const datePart = (item.osLatestDate && item.osLatestDate !== '-')
+                        ? \`<span class="tag-os-date">发布: \${item.osLatestDate}</span>\`
+                        : '';
+                    const verText = item.osLatest.replace(/\s*\(\d{4}-\d{2}-\d{2}\)/, '');
+                    osLatDisplay = \`<span class="tag-os">\${verText}</span>\${latestBadge}\${datePart}\`;
+                }
+
                 const tr = document.createElement('tr');
                 tr.innerHTML = \`
                     <td><strong>\${item.image}</strong></td>
                     <td>\${containerDisplay}</td>
+                    <td>\${osCurDisplay}</td>
+                    <td>\${osLatDisplay}</td>
                     <td>\${item.critical > 0 ? \`<span class="badge badge-crit">\${item.critical}</span>\` : '0'}</td>
                     <td>\${item.high > 0 ? \`<span class="badge badge-high">\${item.high}</span>\` : '0'}</td>
                     <td>\${item.medium > 0 ? \`<span class="badge badge-med">\${item.medium}</span>\` : '0'}</td>
@@ -2648,8 +3049,13 @@ generate_task_brief() {
     local img_failed_count=0
 
     local raw_risk_entries=()
+    local os_inventory_entries=()
     local all_active_containers=()
     local affected_active_containers=()
+    local os_total_count=0
+    local os_eosl_count=0
+    local os_outdated_count=0
+    local os_latest_count=0
 
     for img in "${TARGET_IMAGES[@]}"; do
         local safe_name
@@ -2660,6 +3066,23 @@ generate_task_brief() {
         local json_file="${OUTPUT_DIR}/raw_json/${safe_name}.json"
         local containers
         containers=$(get_associated_containers "$img")
+
+        local os_row os_cur os_lat_ver os_lat_date os_lat_disp os_status
+        os_row=$(get_os_base_info "$safe_name")
+        IFS=$'\t' read -r os_cur os_lat_ver os_lat_date os_lat_disp os_status <<< "$os_row"
+        os_cur="${os_cur:-"-"}"; os_lat_ver="${os_lat_ver:-"-"}"; os_lat_date="${os_lat_date:-"-"}"; os_lat_disp="${os_lat_disp:-"-"}"; os_status="${os_status:-"none"}"
+
+        if [[ "$os_status" != "none" ]]; then
+            os_total_count=$((os_total_count + 1))
+            if [[ "$os_status" == "eosl" ]]; then
+                os_eosl_count=$((os_eosl_count + 1))
+            elif [[ "$os_status" == "outdated" ]]; then
+                os_outdated_count=$((os_outdated_count + 1))
+            elif [[ "$os_status" == "latest" ]]; then
+                os_latest_count=$((os_latest_count + 1))
+            fi
+        fi
+        os_inventory_entries+=("$(printf "%s\t%s\t%s\t%s\t%s\t%s\t%s" "$display_name" "$containers" "$os_cur" "$os_lat_ver" "$os_lat_date" "$os_lat_disp" "$os_status")")
 
         if [[ "$containers" != "-" && -n "$containers" ]]; then
             local prev_ifs="$IFS"
@@ -2716,7 +3139,7 @@ generate_task_brief() {
             fi
 
             if (( crit > 0 || sec > 0 || high > 0 || med > 0 )); then
-                raw_risk_entries+=("$(printf "%05d\t%05d\t%05d\t%05d\t%05d\t%s\t%s\t%s" "$crit" "$sec" "$high" "$med" "$low" "$display_name" "$containers" "$badge")")
+                raw_risk_entries+=("$(printf "%05d\t%05d\t%05d\t%05d\t%05d\t%s\t%s\t%s\t%s" "$crit" "$sec" "$high" "$med" "$low" "$display_name" "$containers" "$badge" "$safe_name")")
                 if [[ "$containers" != "-" && -n "$containers" ]]; then
                     local prev_ifs="$IFS"
                     IFS=','
@@ -2849,6 +3272,7 @@ generate_task_brief() {
   * 扫描失败数量: ${img_failed_count} 个
   * 活跃业务容器: 共 ${#unique_active_containers[@]} 个在线运行 (${active_cnt_str})
   * 风险影响容器: 共 ${#unique_affected_containers[@]} 个受风险波及 (${affected_cnt_str})
+  * 镜像底包态势: 共 ${os_total_count} 个含 OS 底包镜像 (已过保/EOSL: ${os_eosl_count} 个, 可升级: ${os_outdated_count} 个, 已是最新: ${os_latest_count} 个)
 
 【安全态势与风险定级】
   * 综合安全评级: [ ${verdict_title} ]
@@ -2884,13 +3308,19 @@ EOF
                 break
             fi
 
-            local r_crit r_sec r_high r_med r_low r_name r_cnt r_badge
-            IFS=$'\t' read -r r_crit r_sec r_high r_med r_low r_name r_cnt r_badge <<< "$entry"
+            local r_crit r_sec r_high r_med r_low r_name r_cnt r_badge r_safe
+            IFS=$'\t' read -r r_crit r_sec r_high r_med r_low r_name r_cnt r_badge r_safe <<< "$entry"
             r_crit=$((10#$r_crit))
             r_sec=$((10#$r_sec))
             r_high=$((10#$r_high))
             r_med=$((10#$r_med))
             r_low=$((10#$r_low))
+
+            local r_os_row r_os_cur r_os_lv r_os_ld r_os_lat r_os_st r_os_tag=""
+            r_os_row=$(get_os_base_info "$r_safe")
+            IFS=$'\t' read -r r_os_cur r_os_lv r_os_ld r_os_lat r_os_st <<< "$r_os_row"
+            [[ "$r_os_st" == "eosl" ]] && r_os_tag=" [已过保/EOSL]"
+            [[ "$r_os_st" == "latest" ]] && r_os_tag=" [已是最新]"
 
             local priority_label="[P2 高危]"
             local advice="存在高危依赖漏洞，建议限期排查组件版本并完成修复。"
@@ -2920,9 +3350,32 @@ EOF
             cat << EOF >> "$brief_txt"
   ${top_risk_count}. ${priority_label} ${r_name}
      ├─ 关联活跃容器: ${cnt_label}
+     ├─ 镜像底包版本: 当前 ${r_os_cur}${r_os_tag} | 最新 ${r_os_lat}
      ├─ 漏洞发现统计: CRITICAL: ${r_crit} | HIGH: ${r_high} | MEDIUM: ${r_med} | LOW: ${r_low} | SECRETS: ${r_sec}
      └─ 处置行动建议: ${advice}
 EOF
+        done
+    fi
+
+    echo -e "\n【镜像底包版本盘点】" >> "$brief_txt"
+    if [[ ${#os_inventory_entries[@]} -eq 0 ]]; then
+        echo "  - 未检测到镜像底包信息" >> "$brief_txt"
+    else
+        local inv_idx=0
+        for inv_entry in "${os_inventory_entries[@]}"; do
+            inv_idx=$((inv_idx + 1))
+            local o_name o_cnt o_cur o_lv o_ld o_disp o_st o_st_label="未识别"
+            IFS=$'\t' read -r o_name o_cnt o_cur o_lv o_ld o_disp o_st <<< "$inv_entry"
+            case "$o_st" in
+                eosl) o_st_label="🔴 已过保/EOSL" ;;
+                outdated) o_st_label="🟡 可升级" ;;
+                latest) o_st_label="🟢 已是最新" ;;
+                rolling) o_st_label="🔄 滚动版" ;;
+                none) o_st_label="⚪ 无 OS 底包" ;;
+                *) o_st_label="⚪ 待确认" ;;
+            esac
+            echo "  ${inv_idx}. ${o_name} (${o_st_label})" >> "$brief_txt"
+            echo "     └─ 当前底包: ${o_cur} | 最新底包: ${o_disp}" >> "$brief_txt"
         done
     fi
 
@@ -2975,6 +3428,7 @@ EOF
 - **目标镜像总数**: **${total_targets}** 个 (成功: **$(( total_targets - img_failed_count ))**, 失败: **${img_failed_count}**, 成功率: **${success_rate}**)
 - **在线业务容器**: **${#unique_active_containers[@]}** 个正在运行 (\`${active_cnt_str}\`)
 - **受风险波及容器**: **${#unique_affected_containers[@]}** 个活跃容器位于风险镜像中 (\`${affected_cnt_str}\`)
+- **镜像底包版本态势**: 共 **${os_total_count}** 个含 OS 底包镜像 (🔴 已过保/EOSL: **${os_eosl_count}** 个, 🟡 可升级: **${os_outdated_count}** 个, 🟢 已是最新: **${os_latest_count}** 个)
 - **镜像风险层级分布**:
   - 🔴 **严重风险镜像**: **${img_crit_count}** 个
   - 🟠 **高度风险镜像**: **${img_high_count}** 个
@@ -2992,8 +3446,8 @@ EOF
         echo "> ✔ **安全基线良好**：未发现包含严重漏洞、高危漏洞或敏感凭据泄露的风险镜像资产。" >> "$brief_md"
     else
         cat << 'EOF' >> "$brief_md"
-| 优先级 | 目标镜像 | 关联活跃容器 | CRITICAL | HIGH | MEDIUM | SECRETS | 处置建议 |
-| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| 优先级 | 目标镜像 | 关联活跃容器 | 底包版本 (当前 → 最新) | CRITICAL | HIGH | MEDIUM | SECRETS | 处置建议 |
+| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 EOF
         local md_risk_count=0
         for entry in "${sorted_risk_entries[@]}"; do
@@ -3002,13 +3456,26 @@ EOF
                 break
             fi
 
-            local r_crit r_sec r_high r_med r_low r_name r_cnt r_badge
-            IFS=$'\t' read -r r_crit r_sec r_high r_med r_low r_name r_cnt r_badge <<< "$entry"
+            local r_crit r_sec r_high r_med r_low r_name r_cnt r_badge r_safe
+            IFS=$'\t' read -r r_crit r_sec r_high r_med r_low r_name r_cnt r_badge r_safe <<< "$entry"
             r_crit=$((10#$r_crit))
             r_sec=$((10#$r_sec))
             r_high=$((10#$r_high))
             r_med=$((10#$r_med))
             r_low=$((10#$r_low))
+
+            local r_os_row r_os_cur r_os_lv r_os_ld r_os_lat r_os_st r_os_md="-"
+            r_os_row=$(get_os_base_info "$r_safe")
+            IFS=$'\t' read -r r_os_cur r_os_lv r_os_ld r_os_lat r_os_st <<< "$r_os_row"
+            if [[ "$r_os_st" == "none" ]]; then
+                r_os_md="无 OS 底包"
+            elif [[ "$r_os_st" == "eosl" ]]; then
+                r_os_md="\`${r_os_cur}\` *(已过保)* → \`${r_os_lat}\`"
+            elif [[ "$r_os_st" == "latest" ]]; then
+                r_os_md="\`${r_os_cur}\` *(最新)*"
+            else
+                r_os_md="\`${r_os_cur}\` → \`${r_os_lat}\`"
+            fi
 
             local prio_md="**P2 高危**"
             local advice_md="存在高危依赖漏洞，建议限期排查组件版本并完成修复"
@@ -3035,13 +3502,41 @@ EOF
                 cnt_md="\`$r_cnt\` *(运行中)*"
             fi
 
-            echo "| ${prio_md} | \`$r_name\` | ${cnt_md} | **$r_crit** | $r_high | $r_med | **$r_sec** | ${advice_md} |" >> "$brief_md"
+            echo "| ${prio_md} | \`$r_name\` | ${cnt_md} | ${r_os_md} | **$r_crit** | $r_high | $r_med | **$r_sec** | ${advice_md} |" >> "$brief_md"
         done
 
         if (( ${#sorted_risk_entries[@]} > max_top_risks )); then
             echo "" >> "$brief_md"
             echo "*(注: 简报仅列出前 ${max_top_risks} 项最高优先级资产，全部目标请查阅 [summary.md](summary.md) 与 [index.html](index.html))*" >> "$brief_md"
         fi
+    fi
+
+    cat << 'EOF' >> "$brief_md"
+
+---
+
+## 🧱 镜像底层系统 (OS 底包) 版本对照
+
+| 目标镜像 | 关联活跃容器 | 当前底包版本 | 最新底包版本 | 最新版发布日期 | 状态 |
+| :--- | :--- | :--- | :--- | :---: | :---: |
+EOF
+    if [[ ${#os_inventory_entries[@]} -eq 0 ]]; then
+        echo "| - | - | - | - | - | ⚪ 无数据 |" >> "$brief_md"
+    else
+        for inv_entry in "${os_inventory_entries[@]}"; do
+            local o_name o_cnt o_cur o_lv o_ld o_disp o_st o_st_md="⚪ 待确认"
+            IFS=$'\t' read -r o_name o_cnt o_cur o_lv o_ld o_disp o_st <<< "$inv_entry"
+            case "$o_st" in
+                eosl) o_st_md="🔴 已过保 (EOSL)" ;;
+                outdated) o_st_md="🟡 可升级" ;;
+                latest) o_st_md="🟢 已是最新" ;;
+                rolling) o_st_md="🔄 滚动更新" ;;
+                none) o_st_md="⚪ 无 OS 底包" ;;
+            esac
+            local o_lv_md="$o_lv"
+            [[ "$o_lv_md" == "-" && "$o_disp" != "-" ]] && o_lv_md="$o_disp"
+            echo "| \`$o_name\` | \`$o_cnt\` | \`$o_cur\` | \`$o_lv_md\` | $o_ld | $o_st_md |" >> "$brief_md"
+        done
     fi
 
     cat << 'EOF' >> "$brief_md"
@@ -3079,6 +3574,7 @@ EOF
     echo -e "  * 活跃业务容器: 共 ${BOLD}${#unique_active_containers[@]}${NC} 个正在运行 (受影响: ${RED}${#unique_affected_containers[@]}${NC} 个)"
     echo -e "  * 综合安全评级: ${BOLD}${verdict_title}${NC}"
     echo -e "  * 漏洞统计汇总: ${RED}CRITICAL: ${total_crit}${NC} | ${YELLOW}HIGH: ${total_high}${NC} | ${BLUE}MEDIUM: ${total_med}${NC} | LOW: ${total_low} | ${PURPLE}SECRETS: ${total_sec}${NC}"
+    echo -e "  * 镜像底包态势: ${RED}已过保(EOSL): ${os_eosl_count}${NC} | ${YELLOW}有更新: ${os_outdated_count}${NC} | ${GREEN}已是最新: ${os_latest_count}${NC}"
     echo -e "${BOLD}${PURPLE}======================================================================${NC}"
     log_success "任务简报与全量报告已成功生成至: ${OUTPUT_DIR}"
     echo -e "  ├── 📋 任务简报 (纯文本):   ${BOLD}${CYAN}${OUTPUT_DIR}/task_brief.txt${NC}"
@@ -3118,6 +3614,7 @@ main() {
         get_target_images
         run_batch_scan
         log_step "生成评估汇总报告与任务简报"
+        resolve_all_os_base_info
         generate_markdown_report
         generate_html_report
         generate_task_brief

@@ -26,6 +26,9 @@
 - 🎯 **聚焦活跃业务资产**：
   - 默认聚焦于**正在运行中的业务容器镜像**（`--scope running`），大幅缩减全量无效冷备镜像的耗时；亦可一键切换为全量镜像扫描（`--scope all`）。
 - 🔗 **业务容器主动关联**：自动探测并标明发现漏洞的镜像正被哪些活跃业务容器所引用（无论是本地还是远程主机）。
+- 🧱 **镜像底层系统 (OS 底包) 版本比对与过保预警**：
+  - 自动识别每个镜像底层操作系统（Debian / Alpine / Ubuntu / RHEL / Oracle Linux / CentOS / Rocky / Alma 等）当前版本，并联动 `endoflife.date` 自动比对官方**最新版本及发布日期**，精准标注 **EOSL 已停止维护 / 可升级 / 已是最新** 状态。
+  - 内置 **24 小时本地缓存**（`${CACHE_DIR}/os_releases/`）与离线优雅降级，并支持 `--skip-os-check` 跳过在线查询。
 - 🛡️ **多维度安全评估**：
   - **组件与系统漏洞 (`vuln`)**：检测 OS 系统软件包（Debian, Alpine, RedHat 等）及应用程序语言依赖（Node.js, Python, Java, Go, Rust 等）的 CVE 漏洞。
   - **硬编码敏感信息泄露 (`secret`)**：自动发现镜像打包时残留的密码、API Key、Token、私钥等凭据。
@@ -194,6 +197,7 @@ chmod +x docker-trivy-audit.sh
 | | | `--update-java-db` | `false` | 联网更新 Trivy Java (jar) 依赖数据库 |
 | | | `--skip-java-db-update` | `true` | 跳过 Java jar 数据库更新 |
 | | | `--java-db-repository` | `ghcr.io/aquasecurity/trivy-java-db:1` | 自定义 Java 依赖数据库 OCI 仓库地址 |
+| | | `--skip-os-check` | `false` | 跳过在线查询镜像底包 (OS) 官方最新版本 (仍复用本地缓存) |
 | | | `--timeout` | `15m` | 单个镜像扫描的超时上限 |
 | | `-d` | `--debug` | `false` | 开启调试模式，实时输出 Trivy 底层运行日志 |
 | | `-h` | `--help` | - | 显示帮助菜单与常用示例 |
